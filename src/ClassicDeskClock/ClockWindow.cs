@@ -186,17 +186,31 @@ internal sealed class ClockWindow : NativeWindow, IDisposable
         while (above != IntPtr.Zero && above != Handle && !IsWindowVisible(above))
             above = GetWindow(above, GW_HWNDPREV);
 
-        if (above == Handle) return; // already immediately above the desktop host
+        bool selfTopmost = ((long)GetWindowLongPtr(Handle, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        if (IsIconic(Handle)) ShowWindow(Handle, SW_SHOWNOACTIVATE);
 
-        IntPtr target;
-        if (above == IntPtr.Zero || ((long)GetWindowLongPtr(above, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0)
-            target = HWND_TOP; // desktop is raised (Win+D)
+        // If desktopHost is raised (Win+D), no normal visible window sits above it (only null or TOPMOST windows like taskbar).
+        // A non-topmost HWND_TOP cannot rise above a raised desktopHost in Win11, so we temporarily place the clock
+        // in the topmost band (right below `above` if `above` is topmost, e.g. taskbar) until any normal window returns.
+        bool desktopRaised = above == IntPtr.Zero ||
+            (above != Handle && ((long)GetWindowLongPtr(above, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+
+        if (above == Handle) return; // already immediately above desktopHost
+
+        if (desktopRaised)
+        {
+            if (!selfTopmost) SetZOrder(HWND_TOPMOST);
+            if (above != IntPtr.Zero) SetZOrder(above); // stay below taskbar / other topmost windows, above desktopHost
+            if (reason != "watchdog")
+                Log.Info($"Desktop Z-order synced ({reason}): Win+D raised -> TOPMOST below {(above == IntPtr.Zero ? "top" : Describe(above))}");
+        }
         else
-            target = above;    // insert right below `above`, i.e. right above `host`
-
-        SetZOrder(target);
-        if (reason != "watchdog")
-            Log.Info($"Desktop Z-order synced ({reason}): host={Describe(host)} target={(target == HWND_TOP ? "HWND_TOP(Win+D)" : Describe(target))}");
+        {
+            if (selfTopmost) SetZOrder(HWND_NOTOPMOST);
+            SetZOrder(above); // insert right below `above`, i.e. immediately above `host`
+            if (reason != "watchdog")
+                Log.Info($"Desktop Z-order synced ({reason}): normal -> below {Describe(above)}");
+        }
     }
 
     private void SetZOrder(IntPtr insertAfter)
