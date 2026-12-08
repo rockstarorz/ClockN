@@ -17,8 +17,11 @@ internal sealed class ClockWindow : NativeWindow, IDisposable
     private readonly AppSettings _s;
     private readonly ClockRenderer _renderer = new();
     private readonly Surface _surface = new();
-    private readonly WinEventDelegate _fgCallback;
+    private readonly WinEventDelegate _winEventCallback;
+    private readonly System.Windows.Forms.Timer _followUpTimer = new();
     private IntPtr _fgHook;
+    private IntPtr _minHook;
+    private int _followUpStage;
     private int _lastSize;
     private bool _ulwFailed;
     private bool _updatingZOrder;
@@ -30,7 +33,8 @@ internal sealed class ClockWindow : NativeWindow, IDisposable
     public ClockWindow(AppSettings s)
     {
         _s = s;
-        _fgCallback = OnForegroundChanged;
+        _winEventCallback = OnWinEvent;
+        _followUpTimer.Tick += OnFollowUpTick;
     }
 
     public bool IsAlive => Handle != IntPtr.Zero && IsWindow(Handle);
@@ -116,14 +120,53 @@ internal sealed class ClockWindow : NativeWindow, IDisposable
         SyncDesktopZOrder("watchdog");
     }
 
-    private void OnForegroundChanged(IntPtr hook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+    private void OnWinEvent(IntPtr hook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
     {
         if (!IsAlive || ActualLayer != LayerMode.Desktop) return;
-        SyncDesktopZOrder($"fg={Describe(hwnd)}");
+        string tag = eventType switch
+        {
+            EVENT_SYSTEM_FOREGROUND => $"fg={Describe(hwnd)}",
+            EVENT_SYSTEM_MINIMIZESTART => "minStart",
+            EVENT_SYSTEM_MINIMIZEEND => "minEnd",
+            _ => $"ev=0x{eventType:X}",
+        };
+        SyncDesktopZOrder(tag);
+
+        // Win+D raises Progman/WorkerW asynchronously right after firing foreground/minimize events.
+        // Schedule quick follow-ups at 30ms and 120ms so we catch the raise immediately instead of waiting 2s.
+        if (eventType != EVENT_SYSTEM_FOREGROUND || hwnd == DesktopHost.Find())
+            ScheduleFollowUp();
+    }
+
+    private void ScheduleFollowUp()
+    {
+        _followUpStage = 1;
+        _followUpTimer.Stop();
+        _followUpTimer.Interval = 30;
+        _followUpTimer.Start();
+    }
+
+    private void OnFollowUpTick(object? sender, EventArgs e)
+    {
+        _followUpTimer.Stop();
+        if (!IsAlive || ActualLayer != LayerMode.Desktop) return;
+        if (_followUpStage == 1)
+        {
+            SyncDesktopZOrder("followUp-30ms");
+            _followUpStage = 2;
+            _followUpTimer.Interval = 90; // 30 + 90 = 120ms total
+            _followUpTimer.Start();
+        }
+        else if (_followUpStage == 2)
+        {
+            _followUpStage = 0;
+            SyncDesktopZOrder("followUp-120ms");
+        }
     }
 
     /// <summary>
     /// Places the clock immediately above the desktop host (Progman/WorkerW with SHELLDLL_DefView):
+    /// - Skips invisible helper windows (e.g. IME) when inspecting Z-order above desktopHost.
     /// - Normally desktopHost is at the bottom, so the clock stays below every app window.
     /// - On Win+D, Windows raises desktopHost above normal windows; placing the clock immediately
     ///   above desktopHost keeps it visible on the desktop while still below topmost windows (taskbar).
@@ -137,7 +180,12 @@ internal sealed class ClockWindow : NativeWindow, IDisposable
             return;
         }
 
+        // Walk upward from desktopHost, skipping invisible windows (like IME) until we hit
+        // our own clock or the first visible window above the desktop.
         var above = GetWindow(host, GW_HWNDPREV);
+        while (above != IntPtr.Zero && above != Handle && !IsWindowVisible(above))
+            above = GetWindow(above, GW_HWNDPREV);
+
         if (above == Handle) return; // already immediately above the desktop host
 
         IntPtr target;
@@ -166,19 +214,29 @@ internal sealed class ClockWindow : NativeWindow, IDisposable
 
     private void InstallForegroundHook()
     {
-        if (_fgHook != IntPtr.Zero) return;
-        _fgHook = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-            IntPtr.Zero, _fgCallback, 0, 0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        Log.Info($"Foreground hook installed: 0x{_fgHook.ToInt64():X}");
+        if (_fgHook == IntPtr.Zero)
+        {
+            _fgHook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                IntPtr.Zero, _winEventCallback, 0, 0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            Log.Info($"Foreground hook installed: 0x{_fgHook.ToInt64():X}");
+        }
+        if (_minHook == IntPtr.Zero)
+        {
+            _minHook = SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
+                IntPtr.Zero, _winEventCallback, 0, 0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            Log.Info($"Minimize hook installed: 0x{_minHook.ToInt64():X}");
+        }
     }
 
     private void RemoveForegroundHook()
     {
-        if (_fgHook == IntPtr.Zero) return;
-        UnhookWinEvent(_fgHook);
-        _fgHook = IntPtr.Zero;
+        _followUpTimer.Stop();
+        if (_fgHook != IntPtr.Zero) { UnhookWinEvent(_fgHook); _fgHook = IntPtr.Zero; }
+        if (_minHook != IntPtr.Zero) { UnhookWinEvent(_minHook); _minHook = IntPtr.Zero; }
     }
 
     public void Render()
@@ -247,6 +305,7 @@ internal sealed class ClockWindow : NativeWindow, IDisposable
     public void Dispose()
     {
         RemoveForegroundHook();
+        _followUpTimer.Dispose();
         if (Handle != IntPtr.Zero) DestroyHandle();
         _surface.Dispose();
         _renderer.Dispose();

@@ -12,10 +12,21 @@ internal sealed class ClockApp : ApplicationContext
     private readonly System.Windows.Forms.Timer _watchdog = new() { Interval = 2000 };
     private readonly System.Windows.Forms.Timer _ntp = new() { Interval = 6 * 3600 * 1000 };
     private ToolStripMenuItem _syncStatus = null!;
+    private ToolStripMenuItem _tzCurrent = null!;
     private bool _syncing;
+    private bool _tzDialogOpen;
 
     private static readonly (string Name, int Dip)[] Sizes = { ("小", 110), ("中", 150), ("大", 210), ("特大", 280) };
     private static readonly int[] Opacities = { 100, 80, 60, 40, 20 };
+    private static readonly (string Name, int Minutes)[] QuickGmt =
+    {
+        ("GMT+8（北京 / 新加坡）", 480),
+        ("GMT+9（东京 / 首尔）", 540),
+        ("GMT+5:30（印度）", 330),
+        ("GMT+0（伦敦标准）", 0),
+        ("GMT-5（美东标准）", -300),
+        ("GMT-8（美西标准）", -480),
+    };
 
     public ClockApp(LayerMode? forcedLayer = null)
     {
@@ -27,20 +38,12 @@ internal sealed class ClockApp : ApplicationContext
             Log.Info($"Layer forced from command line: {fl}");
             _s.Layer = fl;
         }
+        TimeService.ApplySettings(_s);
         Log.Info($"Settings: pos=({_s.X},{_s.Y}) sizeDip={_s.SizeDip} opacity={_s.OpacityPercent}% layer={_s.Layer} " +
-                 $"seconds={(_s.ShowSeconds ? (_s.SweepSeconds ? "sweep" : "tick") : "hidden")} locked={_s.Locked} tz={_s.TimeZoneId ?? "(system)"}");
+                 $"seconds={(_s.ShowSeconds ? (_s.SweepSeconds ? "sweep" : "tick") : "hidden")} locked={_s.Locked} " +
+                 $"tzMode={_s.TimeZoneMode} tz={TimeService.ZoneLabel()}");
         foreach (var sc in Screen.AllScreens)
             Log.Info($"Screen {sc.DeviceName} primary={sc.Primary} bounds={sc.Bounds} work={sc.WorkingArea} dpi={Native.DpiAtPoint(sc.Bounds.Location)}");
-
-        if (_s.TimeZoneId != null)
-        {
-            try
-            {
-                TimeService.Zone = TimeZoneInfo.FindSystemTimeZoneById(_s.TimeZoneId);
-                TimeService.UseSystemZone = false;
-            }
-            catch { /* unknown id: keep system zone */ }
-        }
 
         EnsureVisiblePosition();
         _clock = new ClockWindow(_s);
@@ -218,6 +221,17 @@ internal sealed class ClockApp : ApplicationContext
         layer.DropDownItems.Add(Radio("置于底层", () => _s.Layer == LayerMode.Bottom, () => SetLayer(LayerMode.Bottom)));
         layer.DropDownItems.Add(Radio("窗口置顶", () => _s.Layer == LayerMode.Topmost, () => SetLayer(LayerMode.Topmost)));
 
+        var tz = new ToolStripMenuItem("时区");
+        _tzCurrent = new ToolStripMenuItem { Enabled = false };
+        tz.DropDownItems.Add(_tzCurrent);
+        tz.DropDownItems.Add(new ToolStripSeparator());
+        tz.DropDownItems.Add(Radio("跟随系统时区", () => _s.TimeZoneMode == TimeZoneMode.System, () => ApplyTimeZone(TimeZoneMode.System, null, _s.FixedOffsetMinutes)));
+        tz.DropDownItems.Add(new ToolStripMenuItem("选择时区 / 自定义 GMT 偏移…", null, (_, _) => OpenTimeZoneDialog()));
+        tz.DropDownItems.Add(new ToolStripSeparator());
+        foreach (var (name, mins) in QuickGmt)
+            tz.DropDownItems.Add(Radio(name, () => _s.TimeZoneMode == TimeZoneMode.FixedOffset && _s.FixedOffsetMinutes == mins,
+                () => ApplyTimeZone(TimeZoneMode.FixedOffset, null, mins)));
+
         var showDate = Check("显示日期与时区", () => _s.ShowDate, () => _s.ShowDate = !_s.ShowDate);
         var locked = Check("锁定位置", () => _s.Locked, () => _s.Locked = !_s.Locked);
         var autostart = Check("开机自动启动", AutoStart.IsEnabled, () => AutoStart.Set(!AutoStart.IsEnabled()));
@@ -227,7 +241,7 @@ internal sealed class ClockApp : ApplicationContext
 
         m.Items.AddRange(new ToolStripItem[]
         {
-            size, opacity, seconds, showDate, layer,
+            size, opacity, seconds, showDate, tz, layer,
             new ToolStripSeparator(),
             locked,
             new ToolStripMenuItem("重置位置", null, (_, _) => ResetPosition()),
@@ -242,6 +256,7 @@ internal sealed class ClockApp : ApplicationContext
         m.Opening += (_, _) =>
         {
             RefreshChecks(m.Items);
+            _tzCurrent.Text = $"当前：{TimeService.ZoneLabel()}（{(_s.TimeZoneMode == TimeZoneMode.System ? "系统" : _s.TimeZoneMode == TimeZoneMode.FixedOffset ? "固定偏移" : "标准时区")}）";
             _syncStatus.Text = TimeService.Offline
                 ? (TimeService.LastSyncUtc == null ? "离线模式（使用系统时间）" : "离线模式（沿用上次校准）")
                 : $"已校准 {TimeService.LastServer}，偏移 {TimeService.Offset.TotalMilliseconds:+0;-0;0} ms";
@@ -270,6 +285,29 @@ internal sealed class ClockApp : ApplicationContext
             if (mi.Tag is Func<bool> isOn) mi.Checked = isOn();
             if (mi.HasDropDownItems) RefreshChecks(mi.DropDownItems);
         }
+    }
+
+    private void ApplyTimeZone(TimeZoneMode mode, string? zoneId, int offsetMinutes)
+    {
+        _s.TimeZoneMode = mode;
+        if (zoneId != null) _s.TimeZoneId = zoneId;
+        _s.FixedOffsetMinutes = offsetMinutes;
+        TimeService.ApplySettings(_s);
+        Log.Info($"Timezone -> mode={_s.TimeZoneMode}, label={TimeService.ZoneLabel()}, id={_s.TimeZoneId}, offsetMin={_s.FixedOffsetMinutes}");
+        OnSettingChanged();
+    }
+
+    private void OpenTimeZoneDialog()
+    {
+        if (_tzDialogOpen) return;
+        _tzDialogOpen = true;
+        try
+        {
+            using var dlg = new TimeZoneDialog(_s);
+            if (dlg.ShowDialog() == DialogResult.OK)
+                ApplyTimeZone(dlg.SelectedMode, dlg.SelectedTimeZoneId, dlg.SelectedOffsetMinutes);
+        }
+        finally { _tzDialogOpen = false; }
     }
 
     private void SetLayer(LayerMode mode)

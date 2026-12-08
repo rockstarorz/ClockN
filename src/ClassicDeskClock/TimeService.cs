@@ -4,12 +4,12 @@ using System.Net.Sockets;
 
 namespace ClassicDeskClock;
 
-/// <summary>Network-corrected time. Never touches the Windows system clock.</summary>
+/// <summary>Network-corrected time and timezone management. Never touches the Windows system clock.</summary>
 internal static class TimeService
 {
     public static TimeSpan Offset { get; private set; }
-    public static TimeZoneInfo Zone { get; set; } = TimeZoneInfo.Local;
-    public static bool UseSystemZone { get; set; } = true;
+    public static TimeZoneMode Mode { get; private set; } = TimeZoneMode.System;
+    public static TimeZoneInfo Zone { get; private set; } = TimeZoneInfo.Local;
     public static DateTime? LastSyncUtc { get; private set; }
     public static string? LastServer { get; private set; }
     public static bool Offline { get; private set; } = true;
@@ -17,20 +17,64 @@ internal static class TimeService
     public static DateTime UtcNow => DateTime.UtcNow + Offset;
     public static DateTime Now => TimeZoneInfo.ConvertTimeFromUtc(UtcNow, Zone);
 
+    public static void ApplySettings(AppSettings s)
+    {
+        Mode = s.TimeZoneMode;
+        switch (s.TimeZoneMode)
+        {
+            case TimeZoneMode.FixedOffset:
+                Zone = CreateFixedZone(s.FixedOffsetMinutes);
+                break;
+            case TimeZoneMode.Standard when !string.IsNullOrWhiteSpace(s.TimeZoneId):
+                try
+                {
+                    Zone = TimeZoneInfo.FindSystemTimeZoneById(s.TimeZoneId);
+                }
+                catch
+                {
+                    Log.Warn($"Unknown TimeZoneId '{s.TimeZoneId}', falling back to system timezone.");
+                    Mode = TimeZoneMode.System;
+                    Zone = TimeZoneInfo.Local;
+                }
+                break;
+            default:
+                Mode = TimeZoneMode.System;
+                Zone = TimeZoneInfo.Local;
+                break;
+        }
+    }
+
+    public static TimeZoneInfo CreateFixedZone(int offsetMinutes)
+    {
+        int clamped = Math.Clamp(offsetMinutes, -720, 840);
+        var off = TimeSpan.FromMinutes(clamped);
+        string name = FormatOffset("GMT", off);
+        return TimeZoneInfo.CreateCustomTimeZone($"Fixed_{clamped}", off, name, name);
+    }
+
+    public static string FormatOffset(string prefix, TimeSpan off)
+    {
+        if (off == TimeSpan.Zero) return $"{prefix}+0";
+        var sign = off < TimeSpan.Zero ? "-" : "+";
+        var abs = off.Duration();
+        return abs.Minutes == 0 ? $"{prefix}{sign}{abs.Hours}" : $"{prefix}{sign}{abs.Hours}:{abs.Minutes:00}";
+    }
+
     public static string ZoneLabel()
     {
         var utc = UtcNow;
+        if (Mode == TimeZoneMode.FixedOffset)
+            return FormatOffset("GMT", Zone.BaseUtcOffset);
+
         var off = Zone.GetUtcOffset(utc);
-        var sign = off < TimeSpan.Zero ? "-" : "+";
-        off = off.Duration();
-        var text = off.Minutes == 0 ? $"UTC{sign}{off.Hours}" : $"UTC{sign}{off.Hours}:{off.Minutes:00}";
+        var text = FormatOffset("UTC", off);
         return Zone.IsDaylightSavingTime(utc) ? text + " DST" : text;
     }
 
     public static void RefreshSystemZone()
     {
         TimeZoneInfo.ClearCachedData();
-        if (UseSystemZone) Zone = TimeZoneInfo.Local;
+        if (Mode == TimeZoneMode.System) Zone = TimeZoneInfo.Local;
     }
 
     /// <summary>Tries each server in order. On failure keeps the last known offset (0 if never synced).</summary>
