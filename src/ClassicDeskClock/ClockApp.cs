@@ -326,6 +326,13 @@ internal sealed class ClockApp : ApplicationContext
 
     private static Icon MakeTrayIcon()
     {
+        try
+        {
+            if (Environment.ProcessPath is { } exe && Icon.ExtractAssociatedIcon(exe) is { } icon)
+                return icon;
+        }
+        catch { /* fallback to drawn icon */ }
+
         using var bmp = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
         using (var g = Graphics.FromImage(bmp))
         using (var r = new ClockRenderer())
